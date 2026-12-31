@@ -1,0 +1,6 @@
+[project]
+name = "coupling"
+version = "0.1.0"
+description = "Systems-level multi-solver physics coupling research on NVIDIA Newton"
+requires-python = ">=3.10"
+dependencies = ["numpy", "warp-lang"]
