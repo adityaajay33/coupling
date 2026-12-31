@@ -222,6 +222,7 @@ class SpeculativeSubspaceADMM(DualKVCacheADMM):
         self._init_scale = float(init_scale)
         self._spec_buffers: dict[str, _SpeculativeBuffers] = {}
         self._spec_initialized = False
+        self._skip_refresh = False
         super().__init__(
             model=model,
             entries=entries,
@@ -316,10 +317,15 @@ class SpeculativeSubspaceADMM(DualKVCacheADMM):
             if buf.joint_qd_k is not None:
                 wp.copy(buf.joint_qd_k, entry.state_1.joint_qd)
 
+    def _step_all_entries(self, control, contacts, dt: float) -> None:
+        for entry in self._entries.values():
+            self._step_entry(entry, control, contacts, dt)
+
     def _step_coupled(self, state_in, state_out, control, contacts, dt: float) -> None:
         del state_out
         dev = self.model.device
-        self._refresh_collision_contact_groups(state_in)
+        if not self._skip_refresh:
+            self._refresh_collision_contact_groups(state_in)
         if float(self._coupling.gamma) > 0.0:
             self._refresh_admm_proximal_masks()
             self._refresh_admm_proximal_view_overrides(refresh_supported_solvers=True)
@@ -351,8 +357,7 @@ class SpeculativeSubspaceADMM(DualKVCacheADMM):
         self._anchor_prefill_base()
         for name, entry in self._entries.items():
             self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
-        for entry in self._entries.values():
-            self._step_entry(entry, control, contacts, dt)
+        self._step_all_entries(control, contacts, dt)
         self._record_prefill_velocities()
         self._update_admm_dual(0, dt)
 
@@ -386,8 +391,7 @@ class SpeculativeSubspaceADMM(DualKVCacheADMM):
             self._accumulate_admm_forces(self._draft_iters + 1, dt, refresh_jv=False, initialize_contact_u=False)
             for name, entry in self._entries.items():
                 self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
-            for entry in self._entries.values():
-                self._step_entry(entry, control, contacts, dt)
+            self._step_all_entries(control, contacts, dt)
 
             # Update KV response compliance cache from exact (f_verify - f_base, dv_force)
             if self._learn_secant:
