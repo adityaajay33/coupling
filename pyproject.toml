@@ -11,3 +11,6 @@ dependencies = ["numpy", "warp-lang"]
 
 [tool.setuptools.packages.find]
 include = ["fast_admm*", "coupling*"]
+
+[tool.ruff]
+line-length = 120
