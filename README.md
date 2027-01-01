@@ -2,7 +2,7 @@
 
 **Drop-in fast ADMM multi-solver physics coupling for unmodified [NVIDIA Newton](https://github.com/newton-physics/newton).**
 
-No fork, no patch files, and zero persistent cross-step state: `FastSolverCoupledADMM` subclasses Newton's `SolverCoupledADMM` directly (~300 lines total across `fast_admm/`) to cut coupled simulation time by **~2×–3.7×** and particle-contact VRAM by **~40×**.
+No fork, no patch files, and zero persistent cross-step state: `FastSolverCoupledADMM` subclasses Newton's `SolverCoupledADMM` directly in two small modules (`fast_admm/kernels.py` and `fast_admm/solver.py`) to cut coupled simulation time by **~2×–3.7×** and particle-contact VRAM by **~40×**.
 
 ---
 
