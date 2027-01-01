@@ -1,64 +1,126 @@
-# coupling
+# coupling (`fast_admm`)
 
-Systems-level research and GPU-accelerated prototypes for making multi-solver physics coupling faster inside [NVIDIA Newton](https://github.com/newton-physics/newton), inspired by LLM inference systems (PagedAttention, hash-indexed KV caches, speculative prefill/decode/verify, and concurrent CUDA Graph DAGs).
+**Drop-in fast ADMM multi-solver physics coupling for unmodified [NVIDIA Newton](https://github.com/newton-physics/newton).**
 
-See [RESEARCH.md](RESEARCH.md) for the full architectural audit, mathematical derivations, failure diagnoses, and [results.tsv](results.tsv) for the complete experiment ledger.
+No fork, no patch files, and zero persistent cross-step state: `FastSolverCoupledADMM` subclasses Newton's `SolverCoupledADMM` directly (~300 lines total across `fast_admm/`) to cut coupled simulation time by **~2×–3.7×** and particle-contact VRAM by **~40×**.
 
-## Upstream Newton Minimal Patch (`patches/newton_admm_kv_speculative.patch`)
+---
 
-Both highest-leverage wins were injected directly into Newton's `SolverCoupledADMM` (`admm_utils.py` + `solver_coupled_admm.py`, clean `git apply` on `newton-physics/newton` `b5d96db`, **29/29 upstream `test_admm_coupled_solver.py` + 7/7 new TDD patch tests passing**):
+## Drop-In Usage (1-Line Swap on Unmodified Newton)
 
-- **Injection 1 (`subspace_draft_iterations`, `subspace_secant_alpha`)**: Speculative subspace draft between exact ADMM passes using live proximal-lumped articulated effective inertia (`body_effective_mass`) and optional zero-warmup CUDA-graph-safe secant compliance.
-- **Injection 2 (`contact_max_per_particle`, default `16`)**: Bounded RP/PP contact capacity, lazy $O(N \times M)$ candidate skipping, and lock-free `wp.atomic_cas` GPU hash dual warm-start (preserves `world_mask` partial resets).
+```bash
+pip install -e .
+```
 
-| Real Newton Multiphysics Task (RTX PRO 4000 Blackwell) | Equal-Budget Stock (`i=2`) | Newton Default | Patched (`i=2, draft=8`) | Outcome |
-|---|---:|---:|---:|---|
-| Franka FR3 `vbd-cable` (`world_count=8`, 405 frames) | `0.0%` (`132 mm`, drops all 8) | `100.0%` (`0 mm`, `47.6 ms`, `i=5`) | **`100.0%` (`0 mm`, `24.5 ms`)** | **0% → 100% success**, **1.94× faster** than default |
-| Franka FR3 `xpbd-chain` (`world_count=8`, 405 frames) | `0.0%` (`123 mm`, drops all 8) | `100.0%` (`7 mm`, `47.0 ms`, `i=5`) | **`100.0%` (`18 mm`, `23.9 ms`, sec)** | **0% → 100% success**, **1.96× faster** than default |
-| Franka FR3 `vbd-cable` (`world_count=1`, 405 frames) | `0.0%` (`131 mm`, dropped) | `100.0%` (`0 mm`, `45.1 ms`, `i=5`) | **`100.0%` (`0 mm`, `22.5 ms`)** | **0% → 100% success**, **2.00× faster** than default |
-| Franka FR3 `xpbd-chain` (`world_count=1`, 405 frames) | `0.0%` (`128 mm`, dropped) | `100.0%` (`1 mm`, `42.6 ms`, `i=5`) | **`100.0%` (`3 mm`, `21.7 ms`)** | **0% → 100% success**, **1.96× faster** than default |
-| MuJoCo 2-Finger Gripper + VBD Soft Block Lift (ADMM RP) | `6.40 mm` RMSE (`260 ms`) | `0.95 mm` RMSE (`977 ms`, `i=8`) | **`0.68 mm` RMSE (`290 ms`, sec)** | **9.4× lower RMSE** than `i=2`, **3.37× faster** than `i=8` |
-| `example_admm_contact_solver` (XPBD pad → ball tray) | `-15.6 mm` pen (`1.76 ms`) | `-0.8 mm` pen (`8.75 ms`, `i=12`) | **`-1.4 mm` pen (`2.37 ms`)** | **11.1× less penetration**, **3.69× faster** than default |
-| `example_mujoco_vbd_admm_solver` (cloth + pendulum) | `0.216 m` RMSE (`9.44 ms`) | `0.090 m` RMSE (`36.1 ms`, `i=8`) | **`0.040 m` RMSE (`17.6 ms`, `i=3`)** | **2.26× tighter** and **2.05× faster** than `i=8` |
-| RP+PP Scaling (`N=2,304` particles, Injection 2) | `280.1 MB` (`0.878 ms`, cart.) | — | **`5.92 MB` (`0.651 ms`)** | **47.3× less VRAM**, **1.35× faster** |
+```python
+# Drop-in replacement for newton.solvers.experimental.coupled.SolverCoupledADMM
+from fast_admm import FastSolverCoupledADMM
 
-## Headline Research Prototype Results (NVIDIA RTX PRO 4000 Blackwell, CUDA Graphs)
+solver = FastSolverCoupledADMM(
+    model=model,
+    entries=entries,
+    coupling=FastSolverCoupledADMM.Config(
+        iterations=2,
+        rho=200.0,
+        gamma=0.001,
+        subspace_draft_iterations=8,   # stateless linearized interface draft between exact passes
+        contact_max_per_particle=16,   # optional O(N) cap on RP/PP contact slots (None = full Cartesian)
+        contact_pairs=FastSolverCoupledADMM.auto_detect_contact_pairs(entries),
+    ),
+)
+```
 
-| Benchmark | Stock Newton | Ours (`A+B+D`) | Speedup | VRAM Saved | Fidelity vs. High-Iter Ref |
-|---|---:|---:|---:|---:|---|
-| `dense_admm_n96` (`9,216` particles, 12-iter ADMM) | `25.27 ms` (`3.73 GB`) | **`2.10 ms` (`30.5 MB`)** | **12.05×** | **122.2×** | `34.6×` faster contact fill, FP32-exact KV hash |
-| `dense_admm_n64` (`4,096` particles, 12-iter ADMM) | `11.58 ms` (`739 MB`) | **`1.81 ms` (`11.0 MB`)** | **6.41×** | **67.2×** | `11.1×` faster contact fill, `0.000048` RMSE |
-| `approach_drop_n28` (mixed free-flight + impact) | `4.58 ms` | **`0.48 ms`** | **9.62×** | **30×** | Dual-graph conditional skip (`2.11×` over static graph) |
-| `admm_cloth_d28` (stiff VBD cloth + rigid attach) | `2.07 ms` (`22.5 mm` err) | **`0.89 ms` (`4.6 mm` err)** | **2.33×** | — | **5.5× lower RMSE**, **4.9× tighter attachment** |
-| `proxy_cloth_bed` (stiff 4:1 mass ratio, 3 iters) | `0.000238` RMSE (Aitken) | **`0.000067` RMSE** | `1.0×` | — | **3.55× higher accuracy** via within-step GPU Anderson |
+---
 
-### What Failed (and Why)
-- **Multi-step TTL Dual KV Cache (`ttl > 1`)**: No convergence gain on chattering contacts because unilateral multipliers drop to $\approx 0$ before liftoff by complementarity.
-- **Cross-step Proxy Anderson KV (`persist=True`) & Temporal Force Extrapolation**: Degraded accuracy (`2.5×–5×` worse RMSE) because discrete contact activation changes support across timesteps and amplifies collision impulse jitter — explaining why **caching smooth compliance operators** (Track B) works where **caching raw force trajectories** (Track C) fails.
+## High-Level Idea: Existing ADMM vs. `FastSolverCoupledADMM`
+
+### Existing `SolverCoupledADMM.step()`
+```python
+# 1. Contact refresh: allocates O(N_a * N_b) slots + linear scans previous frame for warm-start
+snapshot_all_slots(capacity = N_a * N_b)
+reset_all_slots(capacity = N_a * N_b)
+for each new contact (a, b):
+    lambda[i] = linear_scan(prev_slots, (a, b))          # O(active * capacity)
+
+# 2. Outer ADMM loop: runs BOTH full nonlinear solvers 5-12 times per step
+for k in range(5..12):
+    v_new = full_solver.step(state_0, f, dt)             # solves ALL body/particle DOFs
+    Jv, u, lambda = update_duals(v_new)
+```
+
+### `FastSolverCoupledADMM.step()`
+```python
+# 1. O(1) GPU hash warm-start + active-prefix clear + lazy candidate allocation
+hash_table.insert_only(active_contacts_from_prev_step)   # uint64 key = (a << 32) | b
+clear_only(active_prefix)                                # O(active), not O(N_a * N_b)
+for each new contact (a, b):
+    lambda[i] = hash_table.lookup(a, b)                  # O(1) lookup, exact same math
+
+# 2. Only 2 exact full-solver passes with a cheap linearized interface loop in between
+for k in range(2):
+    v_new = full_solver.step(state_0, f, dt)             # exact Pass 0 (anchor) & Pass 1 (verify)
+    Jv, u, lambda = update_duals(v_new)
+
+    if k + 1 < iters:
+        for d in range(8):                               # microseconds; only DOFs with df != 0 move
+            f_d = scatter_coupling_forces(lambda, u, Jv)
+            dp  = dt * (f_d - f_base) + M_p * (v_d - v_k_base)
+            v_d = v_base + (1 / M_eff) * dp              # live articulated effective inertia
+            Jv, u, lambda = update_duals(v_d)
+```
+
+### Why It Works
+1. **Local interface drafting (stateless diagonal Delassus proxy):**
+   Between Pass 0 (exact anchor) and Pass 1 (exact verification), each sub-solver's velocity response to an interface impulse change $\Delta p = \Delta t\,\Delta f + M_p\,\Delta v_k$ is approximated linearly by $\Delta v = M_{\text{eff}}^{-1} \Delta p$, using Newton's live proximal-lumped articulated `body_effective_mass` and `view.particle_mass`.
+   - Every DOF outside the active contact/attachment region has $\Delta f = 0 \implies \Delta v = 0$.
+   - Kinematic bodies/particles, inactive particles, and locked-rotation bodies remain strictly fixed.
+   - Reduced-coordinate solvers (`SolverMuJoCo`, `SolverFeatherstone`, `SolverSteel`) preserve their exact pass-$k$ `body_qd_k` anchor so proximal shifts remain consistent with `joint_qd_k`.
+   - Pass 1 is still a full, unmodified nonlinear solve from the real physics engines.
+2. **Sparse GPU hash dual warm-starting + lazy candidates:**
+   Reuses Newton's `newton._src.geometry.hashtable` (`wp.uint64` keys, `_hashtable_hash`, `HASHTABLE_EMPTY_KEY`) to snapshot and clear only the active contact prefix, skips dead $N_a \times N_b$ proximal candidate arrays whenever `gamma == 0` or both entries support dynamic inertial refresh (XPBD/VBD), and adds an optional `contact_max_per_particle` cap (`None` by default for full backwards compatibility).
+
+---
+
+## Benchmarks on Unmodified Upstream Newton
+
+Measured on **NVIDIA RTX PRO 4000 Blackwell** (Warp 1.19.0, CUDA 13.4, `mujoco_warp` 4.1.0) against completely unmodified `newton-physics/newton` (`b5d96db`), via [`scripts/bench_fast_admm.py`](scripts/bench_fast_admm.py):
+
+| Benchmark (Unmodified Newton) | Stock low-iter | Stock default | `FastSolverCoupledADMM` | Outcome |
+| --- | ---: | ---: | ---: | --- |
+| Franka FR3 `vbd-cable` (405 frames, `w=1`) | `i=2`: `0.0%` (`134 mm` drop, `20.47 ms`) | `i=5`: `100.0%` (`0 mm`, `44.98 ms`) | **`i=2, d=8`: `100.0%` (`1 mm`, `22.61 ms`)** | **0% -> 100% success**, **1.99× faster** than default |
+| Franka FR3 `xpbd-chain` (405 frames, `w=1`) | `i=2`: `0.0%` (`128 mm` drop, `19.52 ms`) | `i=5`: `100.0%` (`1 mm`, `42.71 ms`) | **`i=2, d=8`: `100.0%` (`5 mm`, `21.75 ms`)** | **0% -> 100% success**, **1.96× faster** than default |
+| `example_admm_contact_solver` (120 frames, CUDA graph) | `i=2`: `-15.6 mm` gap (`1.776 ms`) | `i=12`: `-0.8 mm` gap (`8.780 ms`) | **`i=2, d=8`: `-1.4 mm` gap (`2.393 ms`)** | **11.1× less penetration** than `i=2`, **3.67× faster** than `i=12` |
+| RP+PP Scaling (`N = 576`, CUDA graph) | `82,944` slots, `15.07 MB`, `0.622 ms` | — | **`4,608` slots, `1.54 MB`, `0.550 ms`** (`cap=16`) | **9.8× less VRAM**, **1.13× faster** |
+| RP+PP Scaling (`N = 1,024`, CUDA graph) | `262,144` slots, `46.84 MB`, `0.734 ms` | — | **`8,192` slots, `2.33 MB`, `0.562 ms`** (`cap=16`) | **20.1× less VRAM**, **1.31× faster** |
+| RP+PP Scaling (`N = 2,304`, CUDA graph) | `1,327,104` slots, `234.65 MB`, `1.286 ms` | — | **`18,432` slots, `5.87 MB`, `0.583 ms`** (`cap=16`) | **40.0× less VRAM**, **2.21× faster** |
+
+### Known Limitations
+- Because drafting is intentionally **stateless** (no cross-step secant compliance memory), it uses each solver's live lumped inertial mass `1 / M_eff`. On very stiff elastic cloth under high proximal damping (`gamma >= 0.2`) and `iterations >= 3`, `1 / M_eff` ignores internal elastic triangle stiffness; stick to `iterations=2` for drafting or pair with an exact diagonal stiffness estimate in `coupling_eval_effective_mass`.
+- Setting `contact_max_per_particle` below the peak concurrent contacts per particle in a dense scene drops overflow contacts (clamped via `active_count_max`); leave it as `None` when unbounded Cartesian capacity is needed.
+
+---
+
+## Reproducing Tests & Benchmarks
+
+Requires NVIDIA Warp and unmodified `newton-physics/newton` on `PYTHONPATH`:
+
+```bash
+# Run standalone unit + CUDA graph tests against unmodified Newton (8/8 passing)
+PYTHONPATH=.:/path/to/newton python -m unittest tests.test_fast_admm -v
+
+# Reproduce Franka, ADMM contact, and RP+PP scaling benchmarks on unmodified Newton
+PYTHONPATH=.:/path/to/newton PYTHONHASHSEED=0 python scripts/bench_fast_admm.py --suite franka --payload-kind vbd-cable --iters 2 --fast --draft 8
+PYTHONPATH=.:/path/to/newton python scripts/bench_fast_admm.py --suite contact
+PYTHONPATH=.:/path/to/newton python scripts/bench_fast_admm.py --suite scaling
+```
+
+---
 
 ## Repository Layout
 
-- [`patches/newton_admm_kv_speculative.patch`](patches/newton_admm_kv_speculative.patch) — Clean, PR-ready minimal diff implementing Injection 1 + Injection 2 directly on Newton's `SolverCoupledADMM` (`admm_utils.py`, `solver_coupled_admm.py`).
-- [`coupling/dual_kv_cache.py`](coupling/dual_kv_cache.py) — **Track A**: Lock-free `wp.atomic_cas` GPU hash Dual KV Cache, bounded active capacity, fused dual update (`DualKVCacheADMM`).
-- [`coupling/subspace_kv_cache.py`](coupling/subspace_kv_cache.py) — **Track B**: Prefill -> Speculative KV-Compliance Draft -> Exact Verify with proximal-decontaminated BFGS-gated secant learning (`SpeculativeSubspaceADMM`).
-- [`coupling/proxy_kv_accel.py`](coupling/proxy_kv_accel.py) — **Track C**: GPU `wp.mat44` sliding-window Anderson/IQN-ILS KV cache & temporal force predictor (`ProxyKVAccelerated`).
-- [`coupling/stream_coupled.py`](coupling/stream_coupled.py) — **Track D**: Fork-join multi-stream CUDA Graph DAG solver (`ConcurrentSpeculativeADMM`) & active-contact dual-graph dispatcher (`DualGraphADMMRunner`).
-- [`coupling/benchmarks.py`](coupling/benchmarks.py) & [`coupling/profiler.py`](coupling/profiler.py) — 4 Newton multi-physics coupling scenes + CUDA-event phase profiler.
-- [`tests/`](tests/) — 24 GPU unit tests (17 prototype tests + 7 upstream Newton patch TDD tests).
-- [`scripts/`](scripts/) — Reproducible baseline, Track A–D, and real Newton multiphysics benchmark scripts (`exp_newton_patch_benchmark.py`).
-
-## Running Tests & Benchmarks
-
-Requires NVIDIA Warp and `newton-physics/newton` on `PYTHONPATH`:
-
-```bash
-# Apply clean minimal PR patch to Newton (tested on b5d96db)
-git -C /path/to/newton apply /path/to/coupling/patches/newton_admm_kv_speculative.patch
-
-# Verify Newton upstream ADMM suite + patch TDD suite
-PYTHONPATH=.:/path/to/newton python -m unittest newton.tests.test_admm_coupled_solver -v
-PYTHONPATH=.:/path/to/newton python -m unittest tests.test_newton_patch -v
-
-# Run real Franka / gripper / contact multiphysics benchmarks
-PYTHONPATH=.:/path/to/newton python scripts/exp_newton_patch_benchmark.py --suite all --world-count 1
-```
+- [`fast_admm/`](fast_admm/) — Standalone, stateless drop-in package (`FastSolverCoupledADMM`) for unmodified Newton:
+  - [`fast_admm/kernels.py`](fast_admm/kernels.py) — O(1) `wp.uint64` hash dual cache kernels + stateless linearized interface draft kernels.
+  - [`fast_admm/solver.py`](fast_admm/solver.py) — `FastSolverCoupledADMM(SolverCoupledADMM)` drop-in subclass.
+- [`tests/test_fast_admm.py`](tests/test_fast_admm.py) — Unit & CUDA-graph tests verified directly on unmodified upstream Newton.
+- [`scripts/bench_fast_admm.py`](scripts/bench_fast_admm.py) — Reproducible side-by-side benchmarks (`SolverCoupledADMM` vs. `FastSolverCoupledADMM`).
+- [`RESEARCH.md`](RESEARCH.md), [`results.tsv`](results.tsv), [`coupling/`](coupling/), [`patches/`](patches/) — Earlier exploratory research tracks (A–D), ablations (including cross-step secant compliance and what failed), and upstream patch experiments.
