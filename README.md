@@ -119,8 +119,7 @@ PYTHONPATH=.:/path/to/newton python scripts/bench_fast_admm.py --suite scaling
 ## Repository Layout
 
 - [`fast_admm/`](fast_admm/) — Standalone, stateless drop-in package (`FastSolverCoupledADMM`) for unmodified Newton:
-  - [`fast_admm/kernels.py`](fast_admm/kernels.py) — O(1) `wp.uint64` hash dual cache kernels + stateless linearized interface draft kernels.
+  - [`fast_admm/kernels.py`](fast_admm/kernels.py) — O(1) `wp.uint64` hash dual warm-start kernels + stateless linearized interface draft kernels.
   - [`fast_admm/solver.py`](fast_admm/solver.py) — `FastSolverCoupledADMM(SolverCoupledADMM)` drop-in subclass.
 - [`tests/test_fast_admm.py`](tests/test_fast_admm.py) — Unit & CUDA-graph tests verified directly on unmodified upstream Newton.
 - [`scripts/bench_fast_admm.py`](scripts/bench_fast_admm.py) — Reproducible side-by-side benchmarks (`SolverCoupledADMM` vs. `FastSolverCoupledADMM`).
-- [`RESEARCH.md`](RESEARCH.md), [`results.tsv`](results.tsv), [`coupling/`](coupling/), [`patches/`](patches/) — Earlier exploratory research tracks (A–D), ablations (including cross-step secant compliance and what failed), and upstream patch experiments.

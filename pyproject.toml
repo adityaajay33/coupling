@@ -10,7 +10,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy", "warp-lang"]
 
 [tool.setuptools.packages.find]
-include = ["fast_admm*", "coupling*"]
+include = ["fast_admm*"]
 
 [tool.ruff]
 line-length = 120
